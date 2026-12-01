@@ -23,7 +23,11 @@ jobs:
     name: Analyze (C++)
     # Apple Silicon macOS runner: the plugin links -framework Metal, which
     # only resolves on macOS, and Metal itself is arm64-native-GPU only.
-    runs-on: macos-14
+    # Oldest macOS image GitHub still offers. Nothing here pins a deployment
+    # target, so binaries get the build host's OS as minos: built on macos-15
+    # they load on macOS 15 and later, built on macos-26 they would not load
+    # on macOS 15.
+    runs-on: macos-15
     timeout-minutes: 90
     permissions:
       security-events: write
