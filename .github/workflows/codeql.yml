@@ -2,9 +2,12 @@ name: CodeQL
 
 # metal4Foam is a C++ plugin that only compiles against OpenFOAM's headers
 # and libraries, so CodeQL (which traces a real compile for compiled
-# languages) needs a working OpenFOAM install present. That install is
-# cached across runs, keyed on the OpenFOAM version, so only a cache miss
-# (e.g. after bumping OPENFOAM_VERSION below) pays the full build cost.
+# languages) needs a working OpenFOAM install present. Only OpenFOAM's
+# src/ libraries are built (that is all the plugin links against), and the
+# result is cached keyed on the OpenFOAM version, so only a cache miss
+# (e.g. after bumping OPENFOAM_VERSION below) pays the cold build cost.
+# The cache is saved right after that build so a later failure or timeout
+# in the CodeQL steps cannot lose it.
 
 on:
   push:
@@ -12,7 +15,10 @@ on:
   pull_request:
     branches: [ master ]
   schedule:
-    - cron: '23 4 * * 1'  # weekly, Monday 04:23 UTC
+    # Twice a week, not weekly: GitHub evicts caches unused for 7 days, and
+    # a Monday-to-Monday gap sits right on that limit. Mon + Thu keeps the
+    # OpenFOAM cache warm.
+    - cron: '23 4 * * 1,4'
   workflow_dispatch:
 
 env:
@@ -28,7 +34,9 @@ jobs:
     # they load on macOS 15 and later, built on macos-26 they would not load
     # on macOS 15.
     runs-on: macos-15
-    timeout-minutes: 90
+    # A cold OpenFOAM build exceeded the previous 90 minutes (every scheduled
+    # run was cancelled by it). Warm-cache runs take a small fraction of this.
+    timeout-minutes: 180
     permissions:
       security-events: write
       actions: read
@@ -47,34 +55,49 @@ jobs:
             -volname OpenFOAM -size 40g /tmp/OpenFOAM.sparseimage
           hdiutil attach /tmp/OpenFOAM.sparseimage -mountpoint /Volumes/OpenFOAM
 
-      - name: Cache OpenFOAM install
+      # Restore and save are separate steps so the save can happen right
+      # after the build (a combined actions/cache only saves when the whole
+      # job succeeds, which never happened while the job timed out).
+      - name: Restore OpenFOAM install from cache
         id: cache-openfoam
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: /Volumes/OpenFOAM/OpenFOAM-${{ env.OPENFOAM_VERSION }}
-          key: openfoam-${{ env.OPENFOAM_VERSION }}-darwin64Clang-${{ runner.arch }}-v1
+          key: openfoam-${{ env.OPENFOAM_VERSION }}-src-darwin64Clang-${{ runner.arch }}-v2
 
       - name: Install OpenMPI
         run: brew install open-mpi
 
-      - name: Download and build OpenFOAM-${{ env.OPENFOAM_VERSION }}
+      - name: Download and build OpenFOAM-${{ env.OPENFOAM_VERSION }} (src only)
         if: steps.cache-openfoam.outputs.cache-hit != 'true'
         # Plain (non-errexit) shell: OpenFOAM's etc/bashrc config chain
         # returns non-zero from normal, non-fatal probes (e.g. MPI
         # detection), which GitHub's default `bash -e` treats as fatal.
+        # Without errexit, the build commands below check themselves.
         shell: bash {0}
         run: |
-          cd /Volumes/OpenFOAM
+          cd /Volumes/OpenFOAM || exit 1
           curl -fSL -o openfoam.tgz \
-            "https://dl.openfoam.com/source/${OPENFOAM_VERSION}/OpenFOAM-${OPENFOAM_VERSION}.tgz"
-          tar xzf openfoam.tgz
+            "https://dl.openfoam.com/source/${OPENFOAM_VERSION}/OpenFOAM-${OPENFOAM_VERSION}.tgz" || exit 1
+          tar xzf openfoam.tgz || exit 1
           rm openfoam.tgz
           export WM_COMPILER=Clang
           export WM_MPLIB=SYSTEMOPENMPI
           export WM_COMPILE_OPTION=Opt
           source "OpenFOAM-${OPENFOAM_VERSION}/etc/bashrc"
-          cd "$WM_PROJECT_DIR"
-          ./Allwmake -j -s -l
+          cd "$WM_PROJECT_DIR" || exit 1
+          # What the top-level Allwmake does, minus applications/ and
+          # modules/ (the plugin only links libraries built under src/):
+          # wmake's own helper tools first, then the libraries.
+          "$WM_PROJECT_DIR/wmake/src/Allmake" || exit 1
+          src/Allwmake -j -s -l || exit 1
+
+      - name: Save OpenFOAM install to cache
+        if: steps.cache-openfoam.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: /Volumes/OpenFOAM/OpenFOAM-${{ env.OPENFOAM_VERSION }}
+          key: ${{ steps.cache-openfoam.outputs.cache-primary-key }}
 
       # Restrict extraction/analysis to our own source - OpenFOAM itself is
       # a build-time dependency, not code this repo owns or can fix.
